@@ -5,6 +5,7 @@
    - Búsqueda en repositorios médicos reales: Europe PMC, PubMed, openFDA
    - Endpoint de "respuesta con evidencia": busca en Internet + sintetiza
      con Gemini en el estilo de Vivi (voz, SBART, sin markdown)
+   - Endpoints de descarga JSON: ECG, radiografía, consulta virtual
 
    Sin dependencias externas. Requiere Node 18 o superior (fetch nativo).
    Ejecutar:   node server.js
@@ -12,17 +13,14 @@
 
 'use strict';
 
-const http = require('node:http');
+const http   = require('node:http');
+const crypto = require('node:crypto'); // nativo en Node 18+, para uuid
 
 /* --------------------------- Configuración --------------------------- */
 const PORT          = process.env.PORT || 8080;
-// Clave de Gemini del servidor. Si está puesta, se usa esta y el móvil NO
-// necesita llevar la clave. Si no, se acepta la que mande el cliente.
 const GEMINI_KEY    = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL  = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-// Opcional: clave de NCBI para subir el límite de peticiones a PubMed.
 const NCBI_KEY      = process.env.NCBI_API_KEY || '';
-// Contacto recomendado por NCBI (buena educación con su API).
 const NCBI_TOOL     = 'vivi-hj23';
 const NCBI_EMAIL    = process.env.NCBI_EMAIL || '';
 
@@ -34,8 +32,6 @@ function send(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    // CORS abierto: la app puede llamarlo desde el móvil, desde file:// o
-    // desde cualquier hosting.
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
@@ -44,13 +40,44 @@ function send(res, status, obj) {
   res.end(body);
 }
 
+/* Devuelve el JSON como archivo descargable (Content-Disposition: attachment) */
+function sendDownload(res, datos, filename) {
+  const body = JSON.stringify(datos, null, 2);
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${filename}"`,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+/* Añade los metadatos comunes a todos los informes descargables */
+function buildDownloadPayload(datos) {
+  return {
+    ...datos,
+    id_sesion: crypto.randomUUID(),
+    aviso_legal: (
+      '⚠️ Este análisis ha sido generado por inteligencia artificial ' +
+      'con fines exclusivamente orientativos y de investigación. ' +
+      'NO sustituye el diagnóstico, criterio ni supervisión de un ' +
+      'profesional médico cualificado. Ante cualquier síntoma o duda, ' +
+      'consulte a su médico.'
+    ),
+    tipo_uso: 'Estudio / Investigación',
+    generado_por: 'Vivi AI — viviguion.onrender.com'
+  };
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
     let size = 0;
     req.on('data', chunk => {
       size += chunk.length;
-      if (size > 25 * 1024 * 1024) { // 25 MB (imágenes en base64)
+      if (size > 25 * 1024 * 1024) {
         reject(new Error('Cuerpo de la petición demasiado grande'));
         req.destroy();
         return;
@@ -93,10 +120,7 @@ async function fetchJSON(url, opts, timeoutMs = 20000) {
    1) REPOSITORIOS MÉDICOS
    ====================================================================== */
 
-/* ---- Europe PMC (literatura, con abstract en una sola llamada) ---- */
 async function searchEuropePMC(query, limit = 5) {
-  // Ordenamos por relevancia (sort vacío = relevancia en Europe PMC).
-  // Restringimos a artículos con abstract para que la evidencia sea útil.
   const url = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search'
     + '?query=' + encodeURIComponent('(' + query + ') AND HAS_ABSTRACT:Y')
     + '&format=json&resultType=core&pageSize=' + limit;
@@ -122,7 +146,6 @@ async function searchEuropePMC(query, limit = 5) {
   });
 }
 
-/* ---- PubMed / NCBI E-utilities (autoridad; complementa Europe PMC) ---- */
 function ncbiExtra() {
   let s = '&tool=' + NCBI_TOOL;
   if (NCBI_EMAIL) s += '&email=' + encodeURIComponent(NCBI_EMAIL);
@@ -131,14 +154,12 @@ function ncbiExtra() {
 }
 
 async function searchPubMed(query, limit = 5) {
-  // Paso 1: esearch → lista de PMIDs
   const esearch = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi'
     + '?db=pubmed&retmode=json&retmax=' + limit
     + '&sort=relevance&term=' + encodeURIComponent(query) + ncbiExtra();
   const s = await fetchJSON(esearch);
   const ids = (s.json && s.json.esearchresult && s.json.esearchresult.idlist) || [];
   if (!ids.length) return [];
-  // Paso 2: esummary → metadatos
   const esummary = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi'
     + '?db=pubmed&retmode=json&id=' + ids.join(',') + ncbiExtra();
   const sum = await fetchJSON(esummary);
@@ -155,12 +176,11 @@ async function searchPubMed(query, limit = 5) {
       journal: r.fulljournalname || r.source || '',
       year, pmid: id, doi,
       url: 'https://pubmed.ncbi.nlm.nih.gov/' + id + '/',
-      abstract: '' // esummary no trae abstract; Europe PMC lo cubre
+      abstract: ''
     };
   });
 }
 
-/* ---- openFDA (fichas de fármacos) ---- */
 async function searchOpenFDA(drug, limit = 1) {
   const q = 'openfda.generic_name:"' + drug + '"+openfda.brand_name:"' + drug + '"';
   const url = 'https://api.fda.gov/drug/label.json?search='
@@ -186,7 +206,6 @@ async function searchOpenFDA(drug, limit = 1) {
   });
 }
 
-/* ---- Búsqueda combinada de literatura (dedupe por PMID/título) ---- */
 async function searchLiterature(query, limit = 5) {
   const [epmc, pm] = await Promise.allSettled([
     searchEuropePMC(query, limit),
@@ -196,7 +215,6 @@ async function searchLiterature(query, limit = 5) {
   const b = pm.status === 'fulfilled' ? pm.value : [];
   const seen = new Set();
   const out = [];
-  // Europe PMC primero (trae abstract); rellenamos con PubMed lo que falte.
   for (const item of [...a, ...b]) {
     const key = item.pmid || (item.doi || '') || item.title.toLowerCase().slice(0, 60);
     if (!key || seen.has(key)) continue;
@@ -212,7 +230,7 @@ async function searchLiterature(query, limit = 5) {
    ====================================================================== */
 
 function resolveKey(bodyKey, req) {
-  if (GEMINI_KEY) return GEMINI_KEY; // la del servidor manda
+  if (GEMINI_KEY) return GEMINI_KEY;
   const auth = req.headers['authorization'] || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   return bodyKey || bearer || '';
@@ -237,9 +255,6 @@ async function callGemini(key, model, payload) {
   return { text: text || '(sin respuesta)', raw: json };
 }
 
-/* Traduce la consulta clínica (en español) a una búsqueda en INGLÉS para los
-   repositorios médicos, que son mayoritariamente en inglés. Si falla, usa la
-   consulta original. */
 async function optimizeQuery(question, key) {
   if (!key) return question;
   try {
@@ -253,8 +268,6 @@ async function optimizeQuery(question, key) {
       generationConfig: {
         temperature: 0.1,
         maxOutputTokens: 120,
-        // Desactivamos el "pensamiento" del modelo: para extraer palabras clave
-        // no hace falta y, si no, se comía el presupuesto y devolvía vacío.
         thinkingConfig: { thinkingBudget: 0 }
       }
     });
@@ -281,14 +294,11 @@ const routes = {
     time: new Date().toISOString()
   }),
 
-  /* --- proxy Gemini: mismo body que ya usa la app hoy ---
-     Cambiando solo la URL de los 4 fetch de la app, todo sigue funcionando
-     y la clave deja de viajar en el móvil (si la pones en el servidor).   */
+  /* --- proxy Gemini --- */
   'POST /api/gemini': async (body, req) => {
     const key = resolveKey(body.apiKey || body.key, req);
     if (!key) throw httpErr(400, 'Falta la clave de Gemini (ponla en el servidor o mándala en apiKey).');
     const model = body.model || GEMINI_MODEL;
-    // Aceptamos el payload tal cual (contents / systemInstruction / generationConfig)
     const payload = body.payload || {
       contents: body.contents,
       systemInstruction: body.systemInstruction,
@@ -299,7 +309,7 @@ const routes = {
     return { text, raw };
   },
 
-  /* --- solo búsqueda en repositorios (sin IA) --- */
+  /* --- solo búsqueda en repositorios --- */
   'POST /api/repos/search': async (body) => {
     const query = (body.query || body.q || '').trim();
     if (!query) throw httpErr(400, 'Falta "query".');
@@ -308,7 +318,7 @@ const routes = {
     return { query, count: results.length, results };
   },
 
-  /* --- ficha de fármaco (openFDA + resumen IA opcional) --- */
+  /* --- ficha de fármaco --- */
   'POST /api/drug': async (body, req) => {
     const name = (body.name || body.drug || '').trim();
     if (!name) throw httpErr(400, 'Falta "name".');
@@ -332,10 +342,7 @@ const routes = {
     return { drug: name, fda, summary: text };
   },
 
-  /* --- ESTRELLA: responder consultando Internet + guías locales ---
-     El móvil manda la pregunta (y opcionalmente el contexto de sus guías
-     locales). El backend busca en PubMed/Europe PMC, y Gemini sintetiza en
-     el estilo de Vivi, citando las fuentes. */
+  /* --- respuesta con evidencia --- */
   'POST /api/ask': async (body, req) => {
     const question = (body.question || body.q || '').trim();
     if (!question) throw httpErr(400, 'Falta "question".');
@@ -343,14 +350,12 @@ const routes = {
     if (!key) throw httpErr(400, 'Falta la clave de Gemini.');
 
     const localCtx = clamp(body.context || body.localContext || '', 12000);
-    const wantSbart = body.sbart !== false; // por defecto, formato SBART
+    const wantSbart = body.sbart !== false;
     const limit = Math.min(Math.max(parseInt(body.limit, 10) || 4, 1), 8);
 
-    // 1) Buscar evidencia en repositorios (traduciendo antes a inglés)
     const searchTerm = body.searchTerm || await optimizeQuery(question, key);
     const sources = await searchLiterature(searchTerm, limit);
 
-    // 2) Construir el bloque de evidencia numerado
     const evidence = sources.map((s, i) => {
       const cita = [s.authors, s.journal, s.year].filter(Boolean).join('. ');
       return `FUENTE ${i + 1} (${s.source}${s.pmid ? ', PMID ' + s.pmid : ''}):\n`
@@ -359,7 +364,6 @@ const routes = {
         + (s.abstract ? `Resumen: ${s.abstract}\n` : '');
     }).join('\n');
 
-    // 3) Prompt en el estilo de Vivi
     let sys = 'Eres Vivi, asistente de apoyo a la decisión para el personal de enfermería del '
       + 'Hospital Universitari Joan XXIII de Tarragona (turno de tarde). Respondes SIEMPRE en español, '
       + 'con tono claro, cercano y natural, pensado para escucharse por voz.\n'
@@ -368,7 +372,7 @@ const routes = {
       + 'Europe PMC). Integra ambas: prioriza la guía local y complétala o actualízala con la evidencia. '
       + 'Cuando uses un dato de la evidencia, cítalo diciendo (Fuente 1), (Fuente 2), etc.\n\n'
       + 'REGLAS DE ESTILO:\n'
-      + '- Sin markdown, sin tablas, sin asteriscos ni símbolos raros (el sintetizador los lee mal). '
+      + '- Sin markdown, sin tablas, sin asteriscos ni símbolos raros. '
       + 'Usa saltos de línea y guiones simples para listar.\n'
       + '- Si un dato no está ni en la guía ni en la evidencia, dilo con amabilidad y no lo inventes.\n'
       + '- Si es una urgencia vital, recalca activar el protocolo local y avisar al equipo médico.\n';
@@ -377,20 +381,20 @@ const routes = {
       sys += '\nCuando el usuario describa un caso o una sospecha clínica, estructura la respuesta con el '
         + 'modelo SBART:\n'
         + 'S - SITUACIÓN: el problema principal en una frase.\n'
-        + 'B - ANTECEDENTES: contexto clínico relevante (criterios, clasificaciones de riesgo, fenotipos).\n'
-        + 'A - EVALUACIÓN: qué valorar a pie de cama (constantes, signos de alarma, glucemia, monitorización).\n'
-        + 'R - RECOMENDACIÓN: plan de enfermería paso a paso, qué preparar y cuándo avisar al médico.\n'
-        + 'T - TRANSFERENCIA: monitorización posterior, destino del paciente, activación de códigos.\n';
+        + 'B - ANTECEDENTES: contexto clínico relevante.\n'
+        + 'A - EVALUACIÓN: qué valorar a pie de cama.\n'
+        + 'R - RECOMENDACIÓN: plan de enfermería paso a paso.\n'
+        + 'T - TRANSFERENCIA: monitorización posterior, destino, códigos.\n';
     }
 
-    sys += '\nTermina SIEMPRE con esta frase en una línea independiente: '
+    sys += '\nTermina SIEMPRE con: '
       + '"Apoyo a la decisión clínica basado en tus guías y en la evidencia consultada. '
       + 'Prevalecen el protocolo local y el juicio del profesional."';
 
     const userMsg =
-      (localCtx ? '[CONTEXTO DE LAS GUÍAS HJ23 — fuente principal]\n' + localCtx + '\n[FIN DEL CONTEXTO]\n\n' : '')
-      + (evidence ? '[EVIDENCIA RECUPERADA DE REPOSITORIOS MÉDICOS]\n' + evidence + '\n[FIN DE LA EVIDENCIA]\n\n' : '[No se ha recuperado evidencia externa para esta consulta.]\n\n')
-      + 'PREGUNTA DEL PROFESIONAL: ' + question;
+      (localCtx ? '[CONTEXTO DE LAS GUÍAS HJ23]\n' + localCtx + '\n[FIN DEL CONTEXTO]\n\n' : '')
+      + (evidence ? '[EVIDENCIA DE REPOSITORIOS]\n' + evidence + '\n[FIN DE LA EVIDENCIA]\n\n' : '[Sin evidencia externa.]\n\n')
+      + 'PREGUNTA: ' + question;
 
     const { text } = await callGemini(key, GEMINI_MODEL, {
       systemInstruction: { parts: [{ text: sys }] },
@@ -403,6 +407,140 @@ const routes = {
       answer: text,
       sources: sources.map((s, i) => ({ n: i + 1, ...s }))
     };
+  },
+
+  /* ====================================================================
+     NUEVOS ENDPOINTS DE DESCARGA JSON
+     ====================================================================
+
+     Las imágenes se envían como base64 en el body JSON (campo "imagen"),
+     igual que ya hace el proxy /api/gemini. No se necesitan librerías extra.
+
+     Ejemplos de llamada:
+       POST /api/descargar/ecg
+         Body: { "usuario": "juan", "dispositivo": "movil",
+                 "imagen": "<base64>", "mimeType": "image/jpeg" }
+
+       POST /api/descargar/radiografia
+         Body: { "usuario": "juan", "zona": "torax",
+                 "imagen": "<base64>", "mimeType": "image/jpeg" }
+
+       GET  /api/descargar/consulta
+         ?usuario=juan&dispositivo=movil&sintomas=dolor+pecho,fiebre
+     ==================================================================== */
+
+  /* --- ECG --- */
+  'POST /api/descargar/ecg': async (body, req) => {
+    const key = resolveKey(body.apiKey || body.key, req);
+    if (!key) throw httpErr(400, 'Falta la clave de Gemini.');
+    const usuario    = (body.usuario || 'anonimo').trim();
+    const dispositivo = (body.dispositivo || 'desconocido').trim();
+    const imagen     = (body.imagen || '').trim();
+    const mimeType   = body.mimeType || 'image/jpeg';
+    if (!imagen) throw httpErr(400, 'Falta "imagen" en base64.');
+
+    const { text } = await callGemini(key, GEMINI_MODEL, {
+      contents: [{
+        role: 'user',
+        parts: [
+          {
+            text: 'Analiza este electrocardiograma con fines de investigación. '
+              + 'Responde ÚNICAMENTE con un objeto JSON válido (sin markdown, sin texto extra) '
+              + 'con estos campos: ritmo, frecuencia_cardiaca, intervalo_pr, intervalo_qt, '
+              + 'anomalias (array de strings), conclusion, urgencia (baja/media/alta).'
+          },
+          { inlineData: { mimeType, data: imagen } }
+        ]
+      }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 800 }
+    });
+
+    let analisis;
+    try { analisis = JSON.parse(text); }
+    catch (_) { analisis = { texto_crudo: text }; }
+
+    return buildDownloadPayload({
+      tipo: 'Electrocardiograma (ECG)',
+      usuario, dispositivo,
+      fecha: new Date().toISOString(),
+      analisis
+    });
+  },
+
+  /* --- Radiografía --- */
+  'POST /api/descargar/radiografia': async (body, req) => {
+    const key = resolveKey(body.apiKey || body.key, req);
+    if (!key) throw httpErr(400, 'Falta la clave de Gemini.');
+    const usuario    = (body.usuario || 'anonimo').trim();
+    const dispositivo = (body.dispositivo || 'desconocido').trim();
+    const zona       = (body.zona || 'torax').trim();
+    const imagen     = (body.imagen || '').trim();
+    const mimeType   = body.mimeType || 'image/jpeg';
+    if (!imagen) throw httpErr(400, 'Falta "imagen" en base64.');
+
+    const { text } = await callGemini(key, GEMINI_MODEL, {
+      contents: [{
+        role: 'user',
+        parts: [
+          {
+            text: `Analiza esta radiografía de ${zona} con fines de investigación. `
+              + 'Responde ÚNICAMENTE con un objeto JSON válido (sin markdown, sin texto extra) '
+              + 'con estos campos: zona_analizada, densidad_osea, hallazgos (array), '
+              + 'patologias_detectadas (array), recomendacion, urgencia (baja/media/alta).'
+          },
+          { inlineData: { mimeType, data: imagen } }
+        ]
+      }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 800 }
+    });
+
+    let analisis;
+    try { analisis = JSON.parse(text); }
+    catch (_) { analisis = { texto_crudo: text }; }
+
+    return buildDownloadPayload({
+      tipo: 'Radiografía',
+      zona, usuario, dispositivo,
+      fecha: new Date().toISOString(),
+      analisis
+    });
+  },
+
+  /* --- Consulta virtual (asistente de síntomas) --- */
+  'GET /api/descargar/consulta': async (body, req) => {
+    // Para GET, los parámetros vienen en la query string (parseada en el servidor)
+    const key = resolveKey('', req);
+    if (!key) throw httpErr(400, 'Falta la clave de Gemini en el servidor.');
+    const usuario    = (body.usuario || 'anonimo').trim();
+    const dispositivo = (body.dispositivo || 'desconocido').trim();
+    const sintomas   = (body.sintomas || '').trim();
+    if (!sintomas) throw httpErr(400, 'Falta el parámetro "sintomas".');
+
+    const { text } = await callGemini(key, GEMINI_MODEL, {
+      contents: [{
+        role: 'user',
+        parts: [{
+          text: `El paciente "${usuario}" reporta estos síntomas para un estudio de investigación: ${sintomas}. `
+            + 'Responde ÚNICAMENTE con un objeto JSON válido (sin markdown) con estos campos: '
+            + 'sintomas_analizados (array), posibles_causas (array), recomendaciones (array), '
+            + 'medicacion_sugerida (array), derivar_a_especialista (boolean), '
+            + 'especialidad_recomendada (string), urgencia (baja/media/alta).'
+        }]
+      }],
+      generationConfig: { temperature: 0.3, maxOutputTokens: 800 }
+    });
+
+    let analisis;
+    try { analisis = JSON.parse(text); }
+    catch (_) { analisis = { texto_crudo: text }; }
+
+    return buildDownloadPayload({
+      tipo: 'Consulta Virtual de Síntomas',
+      usuario, dispositivo,
+      sintomas_reportados: sintomas,
+      fecha: new Date().toISOString(),
+      respuesta_ia: analisis
+    });
   }
 };
 
@@ -413,9 +551,19 @@ function httpErr(status, message) {
   return e;
 }
 
+/* ─── Parsea query string para peticiones GET con parámetros ─────────── */
+function parseQuery(url) {
+  const idx = url.indexOf('?');
+  if (idx === -1) return {};
+  const params = {};
+  for (const [k, v] of new URLSearchParams(url.slice(idx + 1))) {
+    params[k] = v;
+  }
+  return params;
+}
+
 /* ------------------------------ Servidor ------------------------------ */
 const server = http.createServer(async (req, res) => {
-  // Preflight CORS
   if (req.method === 'OPTIONS') { return send(res, 204, {}); }
 
   const urlPath = req.url.split('?')[0].replace(/\/+$/, '') || '/';
@@ -428,8 +576,19 @@ const server = http.createServer(async (req, res) => {
   if (!handler) return send(res, 404, { error: 'Ruta no encontrada: ' + routeKey });
 
   try {
-    const body = (req.method === 'POST') ? await readBody(req) : {};
+    // POST → leer body JSON | GET → leer query string
+    const body = (req.method === 'POST') ? await readBody(req) : parseQuery(req.url);
+
     const result = await handler(body, req);
+
+    // Si la ruta es de descarga, usar sendDownload; si no, send normal
+    if (urlPath.startsWith('/api/descargar/')) {
+      const tipo = urlPath.split('/').pop();
+      const usuario = (body.usuario || 'anonimo').replace(/[^a-z0-9_-]/gi, '');
+      const filename = `${tipo}_${usuario}_${Date.now()}.json`;
+      return sendDownload(res, result, filename);
+    }
+
     return send(res, 200, result);
   } catch (err) {
     const status = err.status || 500;
@@ -442,3 +601,4 @@ server.listen(PORT, () => {
   console.log('  Clave Gemini en servidor: ' + (GEMINI_KEY ? 'sí' : 'no (la aporta el cliente)'));
   console.log('  Modelo: ' + GEMINI_MODEL);
 });
+
